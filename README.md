@@ -121,6 +121,77 @@ Span types captured: **HTTP server**, **database** (PostgreSQL/Prisma), **cache*
 
 ### 3.1 High-level diagram
 
+```mermaid
+flowchart LR
+    subgraph SDK["1. Developer's Express App + Sentinix SDK"]
+        direction TB
+        A1["Request arrives"] --> A2["Start timer:<br/>process.hrtime.bigint()"]
+        A2 --> A3["Assign trace_id via<br/>AsyncLocalStorage"]
+        A3 --> A4["In-memory buffer:<br/>flush at 100 items<br/>or every 5s"]
+    end
+
+    subgraph GW["2. Ingestion Gateway"]
+        direction TB
+        B1["POST<br/>/api/v1/telemetry/ingest"] --> B2["XADD to Redis<br/>Stream"]
+        B1 --> B3["Return 202<br/>Accepted"]
+    end
+
+    R["3. Redis Streams:<br/>in-memory shock<br/>absorber"]
+
+    subgraph WK["4. Background Worker"]
+        direction TB
+        C1["XREADGROUP: read<br/>batch of 500"] --> C2["Prisma createMany:<br/>bulk insert"]
+        C2 -.->|"Crash before save: no<br/>ACK, retry"| C1
+        C2 -->|"Saved OK"| C3["XACK: remove from<br/>stream"]
+    end
+
+    subgraph PG["5. PostgreSQL"]
+        direction TB
+        subgraph TEL["telemetry schema"]
+            direction TB
+            T1["Trace: full request"] --> T2["Span: sub-operation,<br/>parentSpanId tree"]
+            T1 --> T3["Log: errors and<br/>messages, linked by<br/>traceId"]
+        end
+        subgraph CORE["core schema"]
+            direction TB
+            K1["Organization"] --> K2["Project"]
+            K2 --> K3["ApiKey"]
+            K2 --> K4["Service"]
+        end
+    end
+
+    A4 -->|"Batched HTTP POST"| B1
+    B2 --> R
+    R --> C1
+    C2 --> T1
+
+    classDef sdk fill:#BBDEFB,stroke:#1E88E5,color:#0D2B45
+    classDef gw fill:#D1C4E9,stroke:#7E57C2,color:#2A1B4A
+    classDef redis fill:#E53935,stroke:#B71C1C,color:#FFFFFF,font-weight:bold
+    classDef wk fill:#FFE0B2,stroke:#EF6C00,color:#4A2A00
+    classDef tel fill:#C8E6C9,stroke:#43A047,color:#1B3A1D
+    classDef core fill:#B2EBF2,stroke:#00ACC1,color:#06363D
+
+    class A1,A2,A3,A4 sdk
+    class B1,B2,B3 gw
+    class R redis
+    class C1,C2,C3 wk
+    class T1,T2,T3 tel
+    class K1,K2,K3,K4 core
+
+    style SDK fill:#E3F2FD,stroke:#1E88E5,stroke-width:2px,color:#0D47A1
+    style GW fill:#EDE7F6,stroke:#7E57C2,stroke-width:2px,color:#4527A0
+    style WK fill:#FFF3E0,stroke:#EF6C00,stroke-width:2px,color:#E65100
+    style PG fill:#F5F7FA,stroke:#546E7A,stroke-width:2px,color:#37474F
+    style TEL fill:#E8F5E9,stroke:#43A047,stroke-width:2px,color:#1B5E20
+    style CORE fill:#E0F7FA,stroke:#00ACC1,stroke-width:2px,color:#006064
+
+    linkStyle 6 stroke:#E53935,color:#E53935
+```
+
+<details>
+<summary>Detailed component view (text)</summary>
+
 ```text
  ┌────────────────────┐  ┌────────────────────┐  ┌────────────────────┐
  │ Service A          │  │ Service B          │  │ Service N          │
@@ -171,6 +242,8 @@ Span types captured: **HTTP server**, **database** (PostgreSQL/Prisma), **cache*
  │ REACT DASHBOARD (Vite + Tailwind): trace search, waterfall, log view │
  └──────────────────────────────────────────────────────────────────────┘
 ```
+
+</details>
 
 ### 3.2 System design decisions
 
@@ -359,10 +432,11 @@ Indexes are kept deliberately few on the hot write tables, because every extra i
 git clone https://github.com/jamesxavier/sentinix.git
 cd sentinix
 
-# 2. Start infrastructure (PostgreSQL + Redis)
-docker compose up -d postgres redis
+# 2. Configure environment and start infrastructure (PostgreSQL + Redis)
+cp .env.example .env
+docker compose up -d
 
-# 3. Configure environment
+# 3. Configure server environment (if needed)
 cp server/.env.example server/.env
 
 # 4. Install dependencies (npm workspaces: server, sdk, client)
